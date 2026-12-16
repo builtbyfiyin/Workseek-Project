@@ -748,15 +748,7 @@ app.get(
     }
   }
 );
-      res.json({ count: result.rows[0].count });
-    } catch (error) {
-      console.error("Account assistance count error:", error);
-      res.status(500).json({
-        message: "Unable to load notification count."
-      });
-    }
-  }
-);
+      
 
 app.post("/api/admin/account-assistance/:id/generate-reset-link", requireLogin, requireAdmin, async (req, res) => {
   const requestResult = await pool.query(
