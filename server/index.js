@@ -666,7 +666,7 @@ app.post("/api/certificate", requireLogin, requireRole("employee"), (req, res, n
   });
 });
 
-app.post("/api/account-assistance", authLimiter, async (req, res) => {
+app.post("/api/admin/account-assistance", authLimiter, async (req, res) => {
   const fullName = String(req.body.fullName || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
   const phone = String(req.body.phone || "").trim();
@@ -728,17 +728,26 @@ app.get(
   }
 });
 app.get(
-  "/api/admin/account-assistance/unread-count",
+  "/api/admin/account-assistance",
   requireLogin,
   requireAdmin,
-  async (_req, res) => {
+  async (req, res) => {
     try {
       const result = await pool.query(`
-        SELECT COUNT(*)::int AS count
+        SELECT *
         FROM account_assistance_requests
-        WHERE status = 'pending'
+        ORDER BY created_at DESC
       `);
 
+      res.json({ requests: result.rows });
+    } catch (error) {
+      console.error("Load account assistance error:", error);
+      res.status(500).json({
+        message: "Unable to load account assistance requests."
+      });
+    }
+  }
+);
       res.json({ count: result.rows[0].count });
     } catch (error) {
       console.error("Account assistance count error:", error);
