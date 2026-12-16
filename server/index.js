@@ -666,7 +666,7 @@ app.post("/api/certificate", requireLogin, requireRole("employee"), (req, res, n
   });
 });
 
-app.post("/api/admin/account-assistance", authLimiter, async (req, res) => {
+app.post("/api/account-assistance", authLimiter, async (req, res) => {
   const fullName = String(req.body.fullName || "").trim();
   const email = String(req.body.email || "").trim().toLowerCase();
   const phone = String(req.body.phone || "").trim();
