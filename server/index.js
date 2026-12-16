@@ -116,7 +116,18 @@ async function initializeDatabase() {
     "INSERT INTO admin_accounts (id,email,password_hash) VALUES (1,$1,$2) ON CONFLICT (id) DO NOTHING",
     [String(process.env.ADMIN_EMAIL).trim().toLowerCase(), initialAdminHash]
   );
-  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS profile_picture TEXT");
+  await pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT TRUE");
+  await pool.query("ALTER TABLE users ALTER COLUMN email_verified SET DEFAULT FALSE");
+  await pool.query(`
+  CREATE TABLE IF NOT EXISTS email_verification_tokens (
+    id BIGSERIAL PRIMARY KEY,
+    user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )
+`);
   await pool.query("ALTER TABLE services ADD COLUMN IF NOT EXISTS employment_type VARCHAR(20) NOT NULL DEFAULT 'full-time'");
   await pool.query("ALTER TABLE services ADD COLUMN IF NOT EXISTS work_type TEXT NOT NULL DEFAULT ''");
   await pool.query("ALTER TABLE services ADD COLUMN IF NOT EXISTS experience VARCHAR(80)");
@@ -408,8 +419,55 @@ async function sendEmail({ to, subject, text }) {
   }
   await mailer.sendMail({ from: process.env.MAIL_FROM || process.env.SMTP_USER, to, subject, text });
 }
+function createEmailVerificationToken() {
+  return crypto.randomBytes(32).toString("hex");
+}
 
+function hashEmailVerificationToken(token) {
+  return crypto.createHash("sha256").update(token).digest("hex");
+}
 app.get("/api/health", async (_req, res) => {
+  app.get("/api/verify-email", async (req, res) => {
+  try {
+    const token = String(req.query.token || "");
+
+    if (!token) {
+      return res.status(400).send("Verification link is invalid.");
+    }
+
+    const tokenHash = hashEmailVerificationToken(token);
+
+    const result = await pool.query(
+      `SELECT id, user_id
+       FROM email_verification_tokens
+       WHERE token_hash = $1
+       AND expires_at > NOW()
+       AND used_at IS NULL`,
+      [tokenHash]
+    );
+
+    if (!result.rows.length) {
+      return res.status(400).send("This verification link is invalid or has expired.");
+    }
+
+    const verification = result.rows[0];
+
+    await pool.query(
+      "UPDATE users SET email_verified = TRUE WHERE id = $1",
+      [verification.user_id]
+    );
+
+    await pool.query(
+      "UPDATE email_verification_tokens SET used_at = NOW() WHERE id = $1",
+      [verification.id]
+    );
+
+    return res.send("Your Workseek email has been verified. You can now sign in.");
+  } catch (error) {
+    console.error("Email verification error:", error);
+    return res.status(500).send("Could not verify your email. Please try again.");
+  }
+});
   try {
     await pool.query("SELECT 1");
     res.json({ status: "ok", database: "connected" });
@@ -626,25 +684,70 @@ app.post("/api/account-assistance", authLimiter, async (req, res) => {
   const account = await pool.query("SELECT id FROM users WHERE email=$1 AND role=$2", [email, role]);
   const accountId = account.rows[0]?.id || null;
   const created = await pool.query(
-    `INSERT INTO account_assistance_requests (user_id, full_name, email, phone, account_role, issue_type, description, status)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,'pending') RETURNING id`,
-    [accountId, fullName, email, phone || null, role, issueType, description]
-  );
+  `INSERT INTO account_assistance_requests
+   (user_id, full_name, email, phone, account_role, issue_type, description, status)
+   VALUES (
+     $1::uuid,
+     $2::varchar,
+     $3::varchar,
+     $4::varchar,
+     $5::varchar,
+     $6::varchar,
+     $7::text,
+     'pending'
+   )
+   RETURNING id`,
+  [accountId, fullName, email, phone || null, role, issueType, description]
+);
   await pool.query("INSERT INTO account_assistance_events(request_id,event_type,details,actor) VALUES($1,'submitted','User submitted an account assistance request.','User')", [created.rows[0].id]);
   await createAdminNotification("New account assistance request", `${fullName} submitted an account assistance request.`, "/admin/account-assistance");
   res.status(201).json({ message: "Your request has been submitted. The Workseek admin team will review it." });
 });
+app.get(
+  "/api/admin/account-assistance/unread-count",
+  requireLogin,
+  requireAdmin,
+  async (_req, res) => {
+  try {
 
-app.get("/api/admin/account-assistance", requireLogin, requireAdmin, async (_req, res) => {
-  const result = await pool.query(
-    `SELECT r.id, r.user_id, r.full_name, r.email, r.phone, r.account_role, r.issue_type, r.description, r.status, r.admin_note,
-            r.reset_link_generated_at, r.reset_link_sent_at, r.resolved_at, r.created_at,
-            CASE WHEN u.id IS NULL THEN 'No matching account' WHEN u.suspended=TRUE THEN 'Suspended' ELSE 'Not suspended' END AS account_status,
-            COALESCE((SELECT json_agg(json_build_object('event_type',e.event_type,'details',e.details,'actor',e.actor,'created_at',e.created_at) ORDER BY e.created_at ASC) FROM account_assistance_events e WHERE e.request_id=r.id),'[]'::json) AS events
-     FROM account_assistance_requests r LEFT JOIN users u ON u.id=r.user_id ORDER BY r.created_at DESC`
-  );
-  res.json({ requests: result.rows });
+    const result = await pool.query(`
+      SELECT COUNT(*)::int AS count
+      FROM account_assistance_requests
+      WHERE status = 'pending'
+    `);
+
+    res.json({
+      count: result.rows[0].count
+    });
+
+  } catch (error) {
+    console.error("Account assistance count error:", error);
+    res.status(500).json({
+      message: "Unable to load notification count."
+    });
+  }
 });
+app.get(
+  "/api/admin/account-assistance/unread-count",
+  requireLogin,
+  requireAdmin,
+  async (_req, res) => {
+    try {
+      const result = await pool.query(`
+        SELECT COUNT(*)::int AS count
+        FROM account_assistance_requests
+        WHERE status = 'pending'
+      `);
+
+      res.json({ count: result.rows[0].count });
+    } catch (error) {
+      console.error("Account assistance count error:", error);
+      res.status(500).json({
+        message: "Unable to load notification count."
+      });
+    }
+  }
+);
 
 app.post("/api/admin/account-assistance/:id/generate-reset-link", requireLogin, requireAdmin, async (req, res) => {
   const requestResult = await pool.query(
@@ -659,7 +762,7 @@ app.post("/api/admin/account-assistance/:id/generate-reset-link", requireLogin, 
   const tokenHash = crypto.createHash("sha256").update(token).digest("hex");
   await pool.query("UPDATE password_reset_tokens SET used_at=NOW() WHERE user_id=$1 AND used_at IS NULL", [request.matched_user_id]);
   await pool.query("INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1,$2,NOW()+INTERVAL '30 minutes')", [request.matched_user_id, tokenHash]);
-  const baseUrl = String(process.env.APP_BASE_URL || "http://localhost:5173").replace(/\/$/, "");
+ const baseUrl = String(process.env.APP_BASE_URL || "https://workseek-project.onrender.com").replace(/\/$/, "");
   const resetUrl = `${baseUrl}/reset-password/${token}`;
   let emailSent = false;
   try {
